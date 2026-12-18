@@ -1,47 +1,28 @@
-# 测试记录
+# 测试记录（Makers PostgreSQL SDK 迁移版）
 
-## 已执行
+## 已执行的本地检查
 
 - `node --check cloud-functions/_lib/api.js`：通过。
 - `node --check cloud-functions/api/[[default]].js`：通过。
+- `node --check cloud-functions/api/health.js`：通过。
 - 从 `index.html` 提取内联 JavaScript 后运行 `node --check`：通过。
-- Chromium 390px 视口、模拟 API 响应下运行交互测试：通过。
-  - 训练动作清单有内容，生活习惯任务有 5 项。
-  - 未登录时勾选动作会打开登录/注册弹窗。
-  - 注册成功后显示当前昵称。
-  - 勾选训练项目后，顶部完成百分比从 0% 更新为 20%。
-  - 前端发送 `PUT /api/state` 保存状态。
-  - 新浏览器上下文获取同一模拟云端状态后，能够还原勾选记录。
-  - 390px 视口 `scrollWidth` 等于视口宽度，没有横向溢出。
-  - 未发现页面 JavaScript 运行时错误。
+- 已将数据库访问从原生 `pg` / `DATABASE_URL` 改为 `@edgeone/makers-pg` / `MY_PG_URL` + `MY_PG_SECRET_KEY`。
+- 已在 SQL schema 中增加 `lean_exec_one`（单语句）和 `lean_exec_batch`（批次事务）RPC，并默认拒绝 PUBLIC/anon/authenticated 执行，仅授予 service_role。
+- `/api/health` 现在会实际请求 `lean_exec_one('SELECT 1 AS health')`，不再只返回静态的 `route: active`。
+- 注册已切换为 `lean_register_user` 单 RPC，用户和初始 profile 在同一数据库函数中创建，唯一昵称冲突会保留 PostgreSQL `23505` 错误码。
+- 使用本地 mock `@edgeone/makers-pg` 完成健康检查、注册、Cookie 会话、`/api/me`、登录及确认密码不一致测试；测试通过，但属于模拟 SDK，不代表真实数据库已连通。
+- 已确认前端注册表单含 `confirmPassword`，API 路由保留 `/api/register`、`/api/login`、`/api/me`、资料、训练、体重、动作和完整状态接口。
 
-## 未能执行
+## 尚未执行 / 限制
 
-- 未连接真实 PostgreSQL，因此未执行真实数据库查询、建表、RLS 策略验证。
-- 未部署到用户的 EdgeOne Makers 项目，因此尚未验证 EdgeOne 实际构建、环境变量、HTTPS Cookie 和线上 API 路由。
-- 模拟 API 测试只验证前端流转，不能替代发布后的注册、数据隔离、跨设备验收。
+- 当前执行环境未连接用户的 EdgeOne Makers PostgreSQL，因此没有运行真实 SQL Editor migration、PostgREST RPC、RLS 权限或数据库读写测试。
+- 当前代码尚未推送/部署到用户的 EdgeOne Makers 项目；必须绑定数据库并重新部署，才会生成平台注入的 `MY_PG_URL` / `MY_PG_SECRET_KEY`。
+- 本地静态检查不能证明部署后的 Cookie、同源域名、昵称唯一约束或多设备同步真实可用。
 
+## 部署验收必须先做
 
-## 本次注册交互修复（2026-12-16）
-
-- 注册弹窗新增“再次确认密码”字段，仅在注册模式显示，登录模式隐藏并禁用。
-- 前端在提交前检查密码至少 6 位及两次输入一致；不一致时显示错误，不发送注册请求。
-- `POST /api/register` 同时做服务端二次确认校验，不一致返回 `400 PASSWORD_MISMATCH`。
-- 云端请求网络失败、API 返回 404 或返回静态 HTML 时，会显示“API 路由未部署/未生效”的具体提示，而不是只显示通用错误。
-- 真实数据库、EdgeOne 正式 API 路由仍未部署验证；此补丁不能替代 Cloud Functions 与数据库配置。
-
-
-## 注册无响应与确认密码补丁（2026-12-16 当前版本）
-
-### 已完成的静态检查
-- `node --check cloud-functions/_lib/api.js`：通过。
-- `node --check cloud-functions/api/[[default]].js`：通过。
-- 从最新 `index.html` 提取的内联脚本运行 `node --check`：通过。
-- 注册表单新增“再次确认密码”；前端注册提交会验证昵称格式、密码长度、确认密码非空且两次一致。登录模式隐藏并禁用确认密码输入。
-- `POST /api/register` 服务端也验证 `confirmPassword` 与 `password` 一致。
-- 修复了配置顺序：现在先检查 `AUTH_SECRET`，再写入新用户，避免未配置签名密钥时先占用昵称却无法签发会话。
-- 网络请求失败、404 或返回 HTML 时，前端提供 API 路由/后端部署提示。
-
-### 当前限制
-- 本次环境内 Chromium 导航被管理员策略阻止（`ERR_BLOCKED_BY_ADMINISTRATOR`），因此没有声称本次修改的真实浏览器端到端交互已通过。
-- 尚未连接真实 PostgreSQL，也未在用户的 EdgeOne 项目部署。注册、Cookie、数据库和云端数据隔离仍需在实际部署后验收。
+1. 完整执行最新版 `db/schema.sql`。
+2. 将 Makers PostgreSQL 绑定到项目，前缀为 `MY_PG`，重新部署整个项目。
+3. 设置 `AUTH_SECRET`、`COOKIE_SECURE=true` 和 `SITE_ORIGIN`。
+4. 打开 `/api/health`，必须得到 HTTP 200 且 `database: connected`。
+5. 再执行注册、登录、资料保存、训练打卡、刷新、换浏览器登录和双账号隔离测试。

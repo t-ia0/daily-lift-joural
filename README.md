@@ -1,156 +1,125 @@
-# 薄肌训练打卡：EdgeOne Makers 多用户云端版
+# 薄肌训练打卡：EdgeOne Makers PostgreSQL 多用户版（SDK 修复版）
 
-该项目把现有单页训练日志改为同源 API + PostgreSQL 的多用户版本。前端保留现有训练计划、每日任务、体重记录、个人资料、默认动作编辑、历史记录、音效与本地备份交互。注册时新增“再次确认密码”，前端和服务端都会检查两次输入一致。
+本项目使用腾讯 EdgeOne Makers 内置 PostgreSQL。**不使用 `pg` 原生连接池，也不需要手动填写 `DATABASE_URL`**；后端通过官方 `@edgeone/makers-pg` HTTPS Data API SDK 访问数据库。数据库绑定到项目后，默认绑定前缀 `MY_PG` 会注入 `MY_PG_URL`、`MY_PG_PUBLISHABLE_KEY` 和 `MY_PG_SECRET_KEY`。后端只使用服务端 `MY_PG_SECRET_KEY`，绝不放进前端。
 
-> **重要：为什么点击注册可能没有反应？** 仅把 `index.html` 上传到静态托管并不会创建 `/api/register` 后端。若 EdgeOne 项目没有实际部署 `cloud-functions/api/[[default]].js`、安装 `pg` 依赖、配置数据库与环境变量，注册请求会进入不存在的路由或返回静态 HTML。新版前端会显示具体诊断信息。请部署整个项目，而不是单独上传 HTML。
+> 重要：代码包不能替代控制台绑定。请先在 Makers 创建/选择 PostgreSQL 数据库、执行 `db/schema.sql`、将数据库绑定到这个代码项目（alias/prefix 设为 `MY_PG`），再重新部署整个项目。只上传 `index.html` 会继续导致 `/api/register` 返回 404。
 
-> **当前状态**：源码包通过 Node.js 语法检查和模拟 API 浏览器交互测试；还没有部署到你的 EdgeOne 项目，也没有连接真实数据库。因此目前不能声称线上注册或云端保存已经验证成功。
-
-## 1. 目录结构
+## 1. 项目结构
 
 ```text
-index.html                         # 已改造前端：登录/注册、云端同步、旧数据导入、失败重试
-package.json                       # Node.js Cloud Functions 依赖（pg）
-.env.example                       # 环境变量名称示例，不含实际秘密
+index.html
+package.json                         # @edgeone/makers-pg
+.env.example                         # 需手动配置的非数据库绑定变量示例
 cloud-functions/
   api/
-    [[default]].js                 # /api/* 的通配路由入口
+    [[default]].js                   # /api/* 主路由
+    health.js                        # GET /api/health 数据库连通性检查
   _lib/
-    api.js                         # 完整 API、PBKDF2、签名会话、参数校验、数据隔离
+    api.js                           # 登录、会话、校验、用户隔离与数据操作
+
 db/
-  schema.sql                       # PostgreSQL 建表与 RLS 策略
+  schema.sql                         # 表、RLS、仅服务端角色可运行的 SDK RPC 函数
 ```
 
-## 2. EdgeOne Makers 控制台需要配置什么
+## 2. 按这个顺序配置 EdgeOne Makers
 
-### 2.1 使用支持 Cloud Functions 的代码项目
+### A. 准备数据库并执行 SQL
 
-本项目注册支持“密码 + 再次确认密码”，前后端均校验两次输入一致。若注册没有反应，请先检查 `/api/register` API 是否实际部署；本项目依赖 Node.js 内置模块和 npm 包 `pg`，后端应部署为 **Cloud Functions（Node.js）**，而不只是把 `index.html` 上传到纯静态 Drop。把整个项目目录导入/放入 EdgeOne Makers 代码项目或 Git 仓库，并让平台从项目根目录构建。入口 `cloud-functions/api/[[default]].js` 会根据 EdgeOne 的文件路由约定接收 `/api/*` 请求。
+1. 进入 Makers 的 Storage → PostgreSQL，创建或选择一个数据库。
+2. 打开该数据库的 SQL Editor，将 `db/schema.sql` **完整执行一次**。升级时可再次执行（主要对象使用 `IF NOT EXISTS` / `CREATE OR REPLACE`）。
+3. 此 SQL 除 `users`、`user_profiles`、`workout_logs`、`body_stats`、`default_exercises`、`user_app_state`、`auth_attempts` 外，还创建 `lean_exec_one`、`lean_exec_batch` 和 `lean_register_user` 三个数据库 RPC 函数。它们仅授权给 `service_role`，供服务端 SDK 使用；`lean_register_user` 会原子创建账号和初始资料，避免注册中途失败留下半成品账号。
 
-官方说明：
-- Node.js Cloud Functions 与目录路由：https://pages.edgeone.ai/document/node-functions
-- Functions 的运行时区别与用途：https://pages.edgeone.ai/document/pages-functions-overview
-- 项目环境变量配置：https://pages.edgeone.ai/document/build-guide
+### B. 把数据库绑定到代码项目
 
-### 2.2 创建 PostgreSQL 数据库并执行 SQL
+1. 打开本项目的 PostgreSQL 数据库详情页 → Project Binding / Bind Project。
+2. 选择本训练打卡网站所在的 Makers 项目。
+3. 变量前缀使用 `MY_PG`（若使用其他前缀，必须同步修改后端读取的环境变量名）。
+4. 保存绑定。
 
-1. 在 EdgeOne Makers 的 Storage / PostgreSQL（或兼容的 PostgreSQL 服务）创建数据库。
-2. 打开 SQL 控制台，完整执行 `db/schema.sql`。
-3. 应用运行时通过标准 PostgreSQL 连接串连接数据库（不是浏览器 Data API URL）。
-4. 建议创建专用的非超级用户、`NOBYPASSRLS` 运行账号。示例（请将数据库名、密码替换为自己的值，并在数据库管理账号下执行）：
+绑定后平台自动向 Cloud Functions 提供 `MY_PG_URL` 和 `MY_PG_SECRET_KEY` 等变量。**不要手动把数据库密钥写进 `.env.example`、HTML、Git 或聊天内容。** SDK 的官方连接形式是 `createClient(env.MY_PG_URL, env.MY_PG_SECRET_KEY)`；多表原子操作应封装为数据库函数后通过 `rpc()` 调用。
 
-```sql
-CREATE ROLE lean_app LOGIN PASSWORD '请替换为高强度随机密码' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS;
-GRANT CONNECT ON DATABASE your_database TO lean_app;
-GRANT USAGE ON SCHEMA public TO lean_app;
-GRANT SELECT, INSERT ON users TO lean_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON user_profiles, workout_logs, body_stats, default_exercises, user_app_state TO lean_app;
-GRANT SELECT, INSERT, DELETE ON auth_attempts TO lean_app;
-GRANT USAGE, SELECT ON SEQUENCE auth_attempts_id_seq TO lean_app;
+### C. 设置应用自身环境变量
+
+在项目 Environment Variables / Secrets 中设置以下变量（生产与预览环境分别检查）：
+
+| 变量 | 设置方式 |
+|---|---|
+| `MY_PG_URL` | 由 Makers PostgreSQL 绑定自动注入，不要手动填写 |
+| `MY_PG_SECRET_KEY` | 由绑定自动注入；只能在后端使用，不能公开 |
+| `AUTH_SECRET` | 手动设置至少 32 字节的随机密钥 |
+| `COOKIE_SECURE` | 生产 HTTPS 使用 `true` |
+| `SITE_ORIGIN` | 网站精确来源，例如 `https://你的域名`，不要附加路径 |
+
+生成 `AUTH_SECRET` 的命令（在本地终端运行）：
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
 ```
 
-> 如果数据库服务使用自定义 schema，请相应调整表名与权限。RLS 策略会在每个用户数据事务中用 `set_config('app.user_id', ...)` 设置当前用户，并且 API 的 SQL 仍显式限制 `user_id`。不要把超级用户连接串发给浏览器。
+### D. 部署完整代码，而不是静态上传
 
-### 2.3 配置服务端环境变量
+将本目录作为完整 Makers 代码项目（例如导入 Git 仓库）部署，保证项目根目录包含 `package.json` 与 `cloud-functions/`。依赖 `@edgeone/makers-pg` 必须安装；不要再依赖 `pg` / `DATABASE_URL`。
 
-在 EdgeOne 项目设置的环境变量/Secrets 中配置（生产和预览环境分别确认）：
-
-| 变量 | 必填 | 值 |
-|---|---|---|
-| `DATABASE_URL` | 是 | PostgreSQL 标准连接串，例如 `postgresql://lean_app:密码@主机:5432/数据库?sslmode=require`；须使用服务端账号 |
-| `AUTH_SECRET` | 是 | 至少 32 字节随机密钥。可用 `node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"` 生成 |
-| `COOKIE_SECURE` | 是 | 生产 HTTPS 设置为 `true` |
-| `SITE_ORIGIN` | 推荐 | 站点完整 origin，例如 `https://your-project.example`，不要包含 `/` 后面的路径；用于限制写请求的 Origin |
-
-这些变量只在 Cloud Functions 服务端读取，**不要把它们写入 `index.html`、公开 JSON 或 Git 提交中**。变量变化后重新部署，让新部署生效。
-
-官方环境变量文档：https://pages.edgeone.ai/document/environment-variable
-
-### 2.4 安装依赖并部署
-
-- 确保项目根目录含 `package.json`；平台构建时需要安装 `pg`。
-- 部署整个项目，而不是只部署 `index.html`。
-- 部署后先打开站点，再用下面的 API 测试检查 `/api/me`。未登录时返回 401 是正常的，不应返回静态 HTML 或 404。
-- 检查 EdgeOne Cloud Functions 日志中的数据库连接错误、路由错误和环境变量错误。
-
-## 3. API 接口
-
-所有响应使用统一格式：
-
-- 成功：`{ "ok": true, "data": ... }`
-- 失败：`{ "ok": false, "error": { "code": "...", "message": "..." } }`
-
-| 方法 | 路径 | 登录要求 | 用途 |
-|---|---|---|---|
-| POST | `/api/register` | 否 | 昵称+密码注册并设置 HttpOnly 会话 Cookie |
-| POST | `/api/login` | 否 | 昵称+密码登录 |
-| POST | `/api/logout` | 否 | 清除会话 Cookie |
-| GET | `/api/me` | 是 | 当前用户、资料、会话到期时间 |
-| GET/PUT | `/api/profile` | 是 | 获取或更新身高、目标、训练经验、体重 |
-| GET/POST/DELETE | `/api/workouts` | 是 | 查询、创建/更新、删除训练日志；可按日期范围查询 |
-| GET/POST/DELETE | `/api/body-stats` | 是 | 查询、创建/更新、删除体重数据 |
-| GET/POST/DELETE | `/api/exercises` | 是 | 读取、创建/更新、删除默认动作 |
-| GET/PUT | `/api/state` | 是 | 获取或保存现有前端完整状态（含疲劳、日常打卡与历史计划快照） |
-| POST | `/api/state/import` | 是 | 将本地旧数据合并到当前账号 |
-
-昵称规则为 2–24 个中文字符、字母、数字、下划线或短横线；密码 6–128 位。注册必须在前端再次输入相同密码，服务端也会校验 `confirmPassword`，两次不一致将返回 `PASSWORD_MISMATCH`。登录时不要求再次确认密码。服务端使用每个账号独立随机 salt 的 PBKDF2-HMAC-SHA256（310,000 次、32 字节结果）保存密码哈希，不存明文。会话是 7 天有效期的签名 Token，通过 `HttpOnly; SameSite=Lax; Secure` Cookie 发送。API 不接受来自客户端的 `user_id` 来决定访问身份，所有数据访问均从验证后的会话中取用户 ID。
-
-## 4. PostgreSQL 表
-
-`db/schema.sql` 建立：
-
-- `users`：唯一昵称、PBKDF2 哈希、salt、创建时间。
-- `user_profiles`：身高、最新体重、目标、训练经验。
-- `workout_logs`：日期、动作、工作重量、组数、次数、备注、完成状态。
-- `body_stats`：每日体重。
-- `default_exercises`：每个用户独立的默认训练动作和排序。
-- `user_app_state`：保留前端所有字段，避免仅保存规范化日志而丢失生活习惯、疲劳、疼痛、计划快照等状态。
-- `auth_attempts`：只存由服务端密钥 HMAC 处理过的限流桶，不存明文 IP。
-
-所有用户数据表启用并强制 PostgreSQL Row-Level Security；每个用户数据事务设置 `app.user_id`，并在 SQL 中额外带 `user_id` 条件。
-
-## 5. 如果改用 KV
-
-**本项目目前实现的是 PostgreSQL 版本，不是 KV 版本。** KV 替代时可以考虑以下键结构：
+部署完成后先打开：
 
 ```text
-nickname-index:<规范化昵称> -> user_id
-user:<user_id>:auth              -> {salt, password_hash, created_at}
-user:<user_id>:profile           -> profile JSON
-user:<user_id>:state             -> 全量训练/习惯 JSON
-user:<user_id>:body-stats        -> 日期索引或体重数组
-user:<user_id>:exercises         -> 默认动作 JSON
+https://你的实际域名/api/health
 ```
 
-KV 版本必须让每个 API 先验证签名会话，再从会话读取 `user_id` 并构造该用户的键；绝不允许前端传任意 `user_id` 后就直接读写该键。昵称唯一索引必须有平台提供的原子“仅当不存在时写入”能力，否则并发注册可能抢占同一昵称。全量 JSON 也要处理并发写覆盖、大小限制、历史查询分页、删除与导入事务等问题。由于该应用需要唯一昵称、日期范围查询、事务和多表一致性，推荐优先使用 PostgreSQL。
+成功结果示例：
 
-## 6. 前端行为与旧数据迁移
+```json
+{"ok":true,"data":{"service":"lean-muscle-api","route":"active","database":"connected"}}
+```
 
-- 访客可以浏览训练框架；更改、打卡和保存会提示登录。
-- 登录后的所有资料和打卡状态从 `/api/state` / `/api/profile` 读取；保存通过同源 API 自动同步到云端。
-- 云端写入失败时，本地缓存仍保留，状态栏显示失败原因并出现重试按钮。
-- 若检测到未关联账号的旧本地数据，会显示“导入本地旧记录”。只有用户点确认后才调用 `/api/state/import`，不会自动将旧设备数据覆盖到新账号。
-- 同一账号在不同设备登录会拉取同一份云端状态；未同步的另一台设备可以点重试，但同时编辑同一日期时仍可能发生最后写入覆盖，建议不要在多个设备同时编辑同一天。
-- 登出后不再允许写入；重新登录后会重新读取云端记录。
-- 建议迁移前先从旧网页导出 JSON 备份，并在新站导入成功后再确认无误。
+如果是 404，说明函数路由没有部署到当前域名/项目；如果是 503，按 JSON 的 `error.code` 检查数据库绑定、依赖或 SQL 函数是否创建成功。**健康检查成功后再测试注册。**
 
-## 7. 部署后测试清单
+## 3. 数据访问与安全边界
 
-1. 未登录打开网站：能看到训练内容，账号状态显示未登录。
-2. 点“登录 / 注册” -> 切换到注册 -> 填唯一昵称和至少 6 位密码，注册成功后顶栏显示昵称。
-3. 直接请求 `GET /api/me`（未登录）应返回 `401 UNAUTHENTICATED`；登录后返回当前用户资料。
-4. 保存身高、目标、训练经验和当天体重；状态先显示保存中，再显示云端同步成功。
-5. 勾选训练动作，记录重量/次数；刷新页面后状态保持。
-6. 切换到另一浏览器或无痕窗口，使用相同昵称和密码登录，验证身高、体重、打卡与默认动作一致。
-7. 注册另一个昵称，验证不能读取第一个账号的资料、训练记录或默认动作。
-8. 关闭数据库连接或临时配错 `DATABASE_URL` 进行故障测试时，前端应显示保存失败并保留本地缓存；恢复正确配置后点重试。
-9. 检查数据库行：所有 `user_profiles`、`workout_logs`、`body_stats`、`default_exercises`、`user_app_state` 记录的 `user_id` 应对应登录账号。
+- 账户密码使用 PBKDF2-HMAC-SHA256 + 每账户随机 salt；数据库不存明文密码。
+- 会话通过 HttpOnly Cookie 发送，具有过期时间；后端验证签名后，从会话取得当前 `user_id`。
+- 用户数据查询仍须由 API 构造固定 SQL，并显式带 `user_id`；客户端不能传任意 `user_id` 来切换数据归属。
+- `lean_exec_one` / `lean_exec_batch` 是为了将现有的固定服务端 SQL 迁移到 Makers 的 HTTPS Data API。它们拒绝多语句、注释和非 SELECT/INSERT/UPDATE/DELETE 语句，并仅授予 `service_role`。前端不得直接调用这些函数，也不得获得 `MY_PG_SECRET_KEY`。
+- `lean_exec_batch` 在单次 RPC 中原子执行排队的写入语句；由于 Makers Data API 是 HTTPS 单语句请求而不是持久化 PostgreSQL socket，包含“先返回结果再决定下一条写入”的复杂业务仍会分段提交。这不会改变 API 的 `user_id` 过滤，但不应把多个 HTTP 调用误认为一个 PostgreSQL 原生事务。
+- RLS 表继续要求 `app.user_id`，API 的用户数据事务会设置该值；SQL 还额外过滤对应 `user_id`。`service_role` 的密钥只能留在服务端。
 
-## 8. 本地静态检查
+## 4. API 路由
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET | `/api/health` | 检查函数路由、Makers 数据库绑定及 RPC 函数 |
+| POST | `/api/register` | 昵称＋密码＋再次确认密码注册 |
+| POST | `/api/login` | 登录并设置 HttpOnly 会话 Cookie |
+| POST | `/api/logout` | 退出登录并清除 Cookie |
+| GET | `/api/me` | 当前账号与个人资料 |
+| GET/PUT | `/api/profile` | 读取/修改资料 |
+| GET/POST/DELETE | `/api/workouts` | 查询/保存/删除训练日志 |
+| GET/POST/DELETE | `/api/body-stats` | 查询/保存/删除体重记录 |
+| GET/POST/DELETE | `/api/exercises` | 默认动作的查询/保存/删除 |
+| GET/PUT | `/api/state` | 当前完整状态的云端读取/写入 |
+| POST | `/api/state/import` | 旧本地数据导入当前账号 |
+
+返回格式保持 `{ok:true,data:...}` 或 `{ok:false,error:{code,message}}`。如注册返回 `NICKNAME_TAKEN`，说明该昵称已存在；如 API 返回 404 或 HTML 页面，先修复函数部署，不要反复换密码。
+
+## 5. 部署验收
+
+1. 执行 `db/schema.sql`。
+2. 绑定数据库到当前项目，变量前缀为 `MY_PG`。
+3. 设置 `AUTH_SECRET`、`COOKIE_SECURE`、`SITE_ORIGIN`，重新部署。
+4. 打开 `/api/health`，必须返回 HTTP 200 且 `database: connected`。
+5. 注册昵称＋密码＋确认密码；注册成功后顶部应显示昵称。
+6. 保存身高、目标、经验和体重，查看“保存中 / 已同步”状态。
+7. 勾选一个动作、记录重量与次数，刷新页面确认数据保留。
+8. 换浏览器或手机，用同一账号登录确认读取同一份云端记录。
+9. 注册第二个账号，验证它不能读取第一个账号的资料、日志或默认动作。
+10. 测试旧本地数据导入、失败提示和重试。升级前先导出 JSON 备份。
+
+## 6. 本地静态检查
 
 ```bash
 node --check cloud-functions/_lib/api.js
 node --check cloud-functions/api/[[default]].js
+node --check cloud-functions/api/health.js
 ```
 
-这只能验证语法，不能代替 EdgeOne 实际部署、PostgreSQL 权限、Cookie 和跨设备的端到端测试。
+本地语法和模拟测试不能替代真实 Makers 绑定、SQL Editor 执行和部署后端到端测试。当前项目还没有连接到用户实际的 EdgeOne 项目或数据库，因此上线后仍需按第 5 节完成验收。
